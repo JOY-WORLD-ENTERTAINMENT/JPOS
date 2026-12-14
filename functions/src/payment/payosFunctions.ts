@@ -50,6 +50,7 @@ import {
   confirmedPayOSAttempt,
   isPayOSOrder,
   needsPayOSReconciliation,
+  payOSReconciliationDeadline,
   payOSReconciliationDueAt,
 } from "./payosReconciliationPolicy";
 
@@ -178,6 +179,8 @@ function buildPaymentResult(order: PosOrder) {
 async function getAuthorizedOrder(
   userId: string,
   localOrderId: string,
+  deviceWarehouseId: string,
+  permission: "pos.sales.create" | "pos.payments.manual_confirm" = "pos.sales.create",
   existingSnapshot?: DocumentSnapshot,
 ): Promise<{
   docRef: DocumentReference;
@@ -192,9 +195,10 @@ async function getAuthorizedOrder(
     throw new HttpsError("not-found", "Không tìm thấy đơn hàng.");
   }
   const order = snapshot.data() as PosOrder;
-  const canAccess = order.createdBy === userId || session.warehouses.some(
-    (warehouse) => warehouse.id === order.warehouseId,
-  );
+  const canAccess = order.warehouseId === deviceWarehouseId &&
+    session.warehouses.some((warehouse) => warehouse.id === deviceWarehouseId) &&
+    hasScopedPermission(session.permissions, permission, deviceWarehouseId) &&
+    (permission === "pos.payments.manual_confirm" || order.createdBy === userId);
   if (!canAccess) {
     throw new HttpsError(
       "permission-denied",
@@ -814,6 +818,7 @@ async function createPayOSOrFallback(
 export async function createPayOSPaymentForUser(
   userId: string,
   data: unknown,
+  deviceWarehouseId: string,
 ) {
   const localOrderId = readLocalOrderId(data);
   const existingSnapshot = await db
@@ -821,7 +826,7 @@ export async function createPayOSPaymentForUser(
     .doc(localOrderId)
     .get();
   if (existingSnapshot.exists) {
-    const { docRef, order } = await getAuthorizedOrder(userId, localOrderId, existingSnapshot);
+    const { docRef, order } = await getAuthorizedOrder(userId, localOrderId, deviceWarehouseId, "pos.sales.create", existingSnapshot);
     if (isCompletedOrderStatus(order.status)) {
       return buildPaymentResult(order);
     }
@@ -840,7 +845,7 @@ export async function createPayOSPaymentForUser(
     }
   }
 
-  const stagedOrder = await stagePosOrderForPayOS(userId, data, existingSnapshot);
+  const stagedOrder = await stagePosOrderForPayOS(userId, data, existingSnapshot, deviceWarehouseId);
   const createdOrder = await createPayOSOrFallback(userId, stagedOrder);
   return buildPaymentResult(createdOrder);
 }
@@ -862,9 +867,12 @@ export async function reconcileCompletedPayOSOrder(docRef: DocumentReference, ma
     return (await docRef.get()).data() as PosOrder;
   }
 
+  const expiresAt = payOSReconciliationDeadline(order);
+  if (Date.now() >= expiresAt && order.payosReconciliation?.nextCheckAt == null) return order;
+
   const errors: string[] = [];
   const attempts = [...order.paymentDetails!.attempts].reverse();
-  const deadline = Date.now() + maxDurationMs;
+  const deadline = Math.min(Date.now() + maxDurationMs, expiresAt);
   for (const attempt of attempts) {
     if (!attempt.paymentLinkId) continue;
     if (Date.now() >= deadline) {
@@ -899,15 +907,23 @@ export async function reconcileCompletedPayOSOrder(docRef: DocumentReference, ma
     const snapshot = await transaction.get(docRef);
     const current = snapshot.data() as PosOrder;
     if (!needsPayOSReconciliation(current)) return current;
-    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const cutoff = payOSReconciliationDeadline(current);
+    if (nowMs >= cutoff) {
+      if (current.payosReconciliation?.nextCheckAt == null) return current;
+      transaction.update(docRef, { "payosReconciliation.nextCheckAt": null });
+      return { ...current, payosReconciliation: { ...current.payosReconciliation, nextCheckAt: null } };
+    }
+    const now = new Date(nowMs).toISOString();
     const dueAt = current.payosReconciliation?.dueAt ?? payOSReconciliationDueAt(current) ?? now;
-    const age = Date.now() - Date.parse(dueAt);
-    const retryIntervalMs = age > 24 * 60 * 60_000 ? 30 * 60_000 : age > 60 * 60_000 ? 5 * 60_000 : 60_000;
+    const dueMs = Date.parse(dueAt);
+    const retryIntervalMs = nowMs - dueMs > 60 * 60_000 ? 5 * 60_000 : 60_000;
+    const nextCheck = Math.max(nowMs + retryIntervalMs, dueMs);
     const payosReconciliation = {
       ...current.payosReconciliation, dueAt,
-      nextCheckAt: new Date(Math.max(Date.now() + retryIntervalMs, Date.parse(dueAt))).toISOString(),
+      nextCheckAt: nextCheck < cutoff ? new Date(nextCheck).toISOString() : null,
       lastCheckedAt: now, lastError: errors.join(" ") || null,
-      ...(Date.parse(dueAt) <= Date.now() ? { alertedAt: current.payosReconciliation?.alertedAt ?? now } : {}),
+      ...(dueMs <= nowMs ? { alertedAt: current.payosReconciliation?.alertedAt ?? now } : {}),
     };
     const next = { ...current, payosReconciliation, updatedAt: now };
     transaction.update(docRef, { payosReconciliation, updatedAt: now });
@@ -919,9 +935,10 @@ export async function reconcileCompletedPayOSOrder(docRef: DocumentReference, ma
 export async function getPayOSPaymentStatusForUser(
   userId: string,
   data: unknown,
+  deviceWarehouseId: string,
 ) {
   const localOrderId = readLocalOrderId(data);
-  const { docRef, order } = await getAuthorizedOrder(userId, localOrderId);
+  const { docRef, order } = await getAuthorizedOrder(userId, localOrderId, deviceWarehouseId);
   if (isFixedTransferActive(order)) return buildPaymentResult(order);
   try {
     const synchronized = await syncPayOSOrder(docRef, order);
@@ -948,9 +965,10 @@ export async function getPayOSPaymentStatusForUser(
 export async function handlePayOSPaymentTimeoutForUser(
   userId: string,
   data: unknown,
+  deviceWarehouseId: string,
 ) {
   const localOrderId = readLocalOrderId(data);
-  const { docRef, order } = await getAuthorizedOrder(userId, localOrderId);
+  const { docRef, order } = await getAuthorizedOrder(userId, localOrderId, deviceWarehouseId);
   if (isFixedTransferActive(order)) return buildPaymentResult(order);
   try {
     const synchronized = await syncPayOSOrder(docRef, order, undefined, true);
@@ -972,22 +990,10 @@ export async function handlePayOSPaymentTimeoutForUser(
 export async function confirmPayOSPaymentManuallyForUser(
   userId: string,
   data: unknown,
+  deviceWarehouseId: string,
 ) {
   const localOrderId = readLocalOrderId(data);
-  const authorized = await getAuthorizedOrder(userId, localOrderId);
-  const session = await getPosAuthSession(userId);
-  if (
-    !hasScopedPermission(
-      session.permissions,
-      "pos.payments.manual_confirm",
-      authorized.order.warehouseId,
-    )
-  ) {
-    throw new HttpsError(
-      "permission-denied",
-      "Bạn không có quyền xác nhận thanh toán chuyển khoản thủ công.",
-    );
-  }
+  const authorized = await getAuthorizedOrder(userId, localOrderId, deviceWarehouseId, "pos.payments.manual_confirm");
   if (isFixedTransferActive(authorized.order)) {
     const confirmedOrder = await confirmFixedTransferForOrder(
       userId,
@@ -1093,9 +1099,10 @@ export async function confirmPayOSPaymentManuallyForUser(
 export async function resumePayOSPaymentForUser(
   userId: string,
   data: unknown,
+  deviceWarehouseId: string,
 ) {
   const localOrderId = readLocalOrderId(data);
-  const authorized = await getAuthorizedOrder(userId, localOrderId);
+  const authorized = await getAuthorizedOrder(userId, localOrderId, deviceWarehouseId);
   if (isFixedTransferActive(authorized.order)) {
     return buildPaymentResult(authorized.order);
   }
@@ -1293,9 +1300,10 @@ export async function cancelSupersededPayOSAttempt(
 export async function recreatePayOSPaymentForUser(
   userId: string,
   data: unknown,
+  deviceWarehouseId: string,
 ) {
   const localOrderId = readLocalOrderId(data);
-  const authorized = await getAuthorizedOrder(userId, localOrderId);
+  const authorized = await getAuthorizedOrder(userId, localOrderId, deviceWarehouseId);
   if (isFixedTransferActive(authorized.order)) {
     return buildPaymentResult(authorized.order);
   }
@@ -1330,9 +1338,10 @@ export async function recreatePayOSPaymentForUser(
 export async function cancelPayOSPaymentForUser(
   userId: string,
   data: unknown,
+  deviceWarehouseId: string,
 ) {
   const localOrderId = readLocalOrderId(data);
-  const authorized = await getAuthorizedOrder(userId, localOrderId);
+  const authorized = await getAuthorizedOrder(userId, localOrderId, deviceWarehouseId);
   if (isFixedTransferActive(authorized.order)) {
     const cancelledOrder = await cancelFixedTransferForOrder(
       userId,

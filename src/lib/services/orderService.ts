@@ -235,17 +235,18 @@ export async function fetchCloseoutOrders(
 
 export async function retryOrderSync(
   localOrderId: string,
+  hkOrderNumber?: string,
 ): Promise<{ localOrderId: string; status: OrderStatus; queued: boolean }> {
   const callable = httpsCallable<
     {
       action: "retryOrderSync";
-      payload: { localOrderId: string };
+      payload: { localOrderId: string; hkOrderNumber?: string };
     },
     { localOrderId: string; status: OrderStatus; queued: boolean }
   >(functions, "getPosAuthSession");
   const result = await callable(await withDeviceAuth({
     action: "retryOrderSync" as const,
-    payload: { localOrderId },
+    payload: { localOrderId, ...(hkOrderNumber ? { hkOrderNumber } : {}) },
   }));
   return result.data;
 }

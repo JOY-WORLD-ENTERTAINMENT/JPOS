@@ -13,15 +13,20 @@ import { isVietnamMemberPackageCategory, loadVietnamSaleSettings, resolveVietnam
 import {
   confirmRemotePayment,
   createRemoteOrder,
+  hkPaymentRecordIsMissing,
   queryPaymentStatus,
   readRemoteOrderPayAmount,
 } from "../services/hkApiService";
 import { getPosAuthSession } from "../services/posAuthService";
 import {
   canClaimRemoteOrderSync,
+  canContinueRemoteOrderSync,
   canQueueRemoteOrderRetry,
+  canRecoverStaleRemoteOrderSync,
   isRevenueEligibleOrder,
   paidOrderSyncStatus,
+  REMOTE_ORDER_SYNC_RETRY_LIMIT,
+  REMOTE_ORDER_SYNC_TIMEOUT_MS,
   shouldSynchronizeRemoteOrder,
 } from "./orderLifecycle";
 import {
@@ -454,6 +459,7 @@ function createDraftOrder(
   return {
     localOrderId: input.localOrderId,
     hkOrderNumber: null,
+    hkCreateAttempted: false,
     invoiceRequestToken: createInvoiceRequestToken(),
     invoiceRequestCreatedAt: now,
     shopId: input.shopId,
@@ -527,8 +533,12 @@ export async function stagePosOrderForPayOS(
   userId: string,
   data: unknown,
   initialSnapshot?: DocumentSnapshot,
+  deviceWarehouseId?: string,
 ): Promise<PosOrder> {
   const input = validateOrderInput(data);
+  if (deviceWarehouseId !== undefined && input.warehouseId !== deviceWarehouseId) {
+    throw new HttpsError("permission-denied", "Đơn hàng không thuộc điểm bán của máy POS.");
+  }
   const docRef = db.collection(POS_COLLECTIONS.orders).doc(input.localOrderId);
   const existingSnapshot = initialSnapshot ?? await docRef.get();
   if (existingSnapshot.exists) {
@@ -589,7 +599,7 @@ export async function stagePosOrderForPayOS(
     const existing = snapshot.exists ? snapshot.data() as PosOrder : null;
     if (existing) {
       assertMemberAssociation(existing, input);
-      if (existing.createdBy !== userId) {
+      if (existing.createdBy !== userId || existing.warehouseId !== input.warehouseId) {
         throw new HttpsError("permission-denied", "Bạn không có quyền tạo thanh toán cho đơn hàng này.");
       }
       if (existing.status !== "DRAFT" || existing.orderKind === "MEMBER_PACKAGE") {
@@ -1197,9 +1207,9 @@ export async function listCloseoutOrdersForUser(
 
   const ordersCollection = db.collection(POS_COLLECTIONS.orders);
   const [snapshot, refundSnapshot] = await Promise.all([
-    ordersCollection.where("paidAt", ">=", input.startAt)
+    ordersCollection.where("warehouseId", "==", input.warehouseId).where("paidAt", ">=", input.startAt)
       .where("paidAt", "<", input.endAt).orderBy("paidAt", "desc").limit(5_001).get(),
-    ordersCollection.where("refundedAt", ">=", input.startAt)
+    ordersCollection.where("warehouseId", "==", input.warehouseId).where("refundedAt", ">=", input.startAt)
       .where("refundedAt", "<", input.endAt).orderBy("refundedAt", "desc").limit(5_001).get(),
   ]);
 
@@ -1262,19 +1272,56 @@ export async function getLatestPosOrderForUser(
   return { order: order ?? null };
 }
 
+const HK_RECONCILIATION_REQUIRED =
+  "Cần đối chiếu với HK và nhập mã đơn HK đã xác minh trước khi đồng bộ lại.";
+
+function queueRemoteOrderSync(order: PosOrder) {
+  return {
+    status: "LOCAL_PAID",
+    paymentStatus: order.paymentStatus ?? "PAID",
+    syncStatus: "PENDING",
+    syncOperationId: null,
+    version: (order.version ?? 0) + 1,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function requireHkOrderReconciliation(order: PosOrder) {
+  return {
+    status: "SYNC_FAILED",
+    syncStatus: "SYNC_FAILED",
+    syncOperationId: null,
+    version: (order.version ?? 0) + 1,
+    updatedAt: new Date().toISOString(),
+    sync: {
+      // Exhaust the automatic retry budget while the HK create outcome is unknown.
+      retryCount: Math.max(order.sync?.retryCount ?? 0, REMOTE_ORDER_SYNC_RETRY_LIMIT),
+      lastError: HK_RECONCILIATION_REQUIRED,
+      syncedAt: null,
+      requiresHkReconciliation: true,
+    },
+  };
+}
+
 export async function retryPosOrderSyncForUser(
   userId: string,
   data: unknown,
+  deviceWarehouseId: string,
 ) {
-  const localOrderId =
+  const input =
     data && typeof data === "object"
-      ? (data as { localOrderId?: unknown }).localOrderId
-      : undefined;
+      ? data as { localOrderId?: unknown; hkOrderNumber?: unknown }
+      : {};
+  const { localOrderId } = input;
+  const hkOrderNumber = typeof input.hkOrderNumber === "string" ? input.hkOrderNumber.trim() : undefined;
   if (
     typeof localOrderId !== "string" ||
     !/^ORD-\d{10,13}-[A-Z0-9]{6}$/.test(localOrderId)
   ) {
     throw new HttpsError("invalid-argument", "Mã đơn hàng không hợp lệ.");
+  }
+  if (input.hkOrderNumber !== undefined && (!hkOrderNumber || !/^[A-Za-z0-9_-]{1,64}$/.test(hkOrderNumber))) {
+    throw new HttpsError("invalid-argument", "Mã đơn HK không hợp lệ.");
   }
 
   const session = await getPosAuthSession(userId);
@@ -1289,6 +1336,7 @@ export async function retryPosOrderSyncForUser(
 
   const order = snapshot.data() as PosOrder;
   if (
+    order.warehouseId !== deviceWarehouseId ||
     !warehouseIds.has(order.warehouseId) ||
     !hasScopedPermission(
       session.permissions,
@@ -1309,24 +1357,50 @@ export async function retryPosOrderSyncForUser(
     };
   }
 
-  const updatedAt = new Date().toISOString();
+  if (hkOrderNumber) {
+    if (!order.sync?.requiresHkReconciliation || order.hkOrderNumber) {
+      throw new HttpsError("failed-precondition", "Đơn này không cần liên kết mã HK.");
+    }
+    const response = await queryPaymentStatus({ orderNumber: hkOrderNumber });
+    if (
+      response.data?.orderNumber !== hkOrderNumber ||
+      (!isRemotePaymentConfirmed(response) && !isRemotePaymentRetryable(response))
+    ) {
+      throw new HttpsError("failed-precondition", "HK chưa xác nhận mã đơn ở trạng thái có thể đồng bộ.");
+    }
+  }
+
+  const linkedOrders = hkOrderNumber
+    ? db.collection(POS_COLLECTIONS.orders).where("hkOrderNumber", "==", hkOrderNumber).limit(1)
+    : null;
   const queued = await db.runTransaction(async (transaction) => {
     const currentSnapshot = await transaction.get(docRef);
     if (!currentSnapshot.exists) return false;
     const current = currentSnapshot.data() as PosOrder;
-    if (!canQueueRemoteOrderRetry(current)) return false;
+    if (current.warehouseId !== deviceWarehouseId || !canQueueRemoteOrderRetry(current)) return false;
+    if (hkOrderNumber && linkedOrders) {
+      if (!current.sync?.requiresHkReconciliation || current.hkOrderNumber) return false;
+      if (!(await transaction.get(linkedOrders)).empty) {
+        throw new HttpsError("already-exists", "Mã đơn HK đã được liên kết với một đơn POS.");
+      }
+    } else if (!current.hkOrderNumber && current.hkCreateAttempted !== false) {
+      if (!current.sync?.requiresHkReconciliation) {
+        transaction.update(docRef, requireHkOrderReconciliation(current));
+      }
+      return false;
+    }
     transaction.update(docRef, {
-      status: "LOCAL_PAID",
-      paymentStatus: current.paymentStatus ?? "PAID",
-      syncStatus: "PENDING",
-      syncOperationId: null,
-      version: (current.version ?? 0) + 1,
-      updatedAt,
+      ...queueRemoteOrderSync(current),
+      ...(hkOrderNumber ? { hkOrderNumber } : {}),
       "sync.retryCount": 0,
       "sync.lastError": null,
+      "sync.requiresHkReconciliation": false,
     });
     return true;
   });
+  if (queued && hkOrderNumber) {
+    logger.info("[Đồng bộ đơn] Đã liên kết mã HK sau đối soát", { localOrderId, hkOrderNumber, userId });
+  }
   return {
     localOrderId,
     status: queued ? "LOCAL_PAID" : order.status,
@@ -1341,9 +1415,18 @@ function isRemotePaymentConfirmed(response: {
   return response.success && Number(response.data?.payStatus) === 2;
 }
 
+function isRemotePaymentRetryable(response: {
+  success: boolean;
+  data: Record<string, unknown> | null;
+}): boolean {
+  const status = response.data?.payStatus;
+  return response.success && (status === 0 || status === "0" || status === 3 || status === "3");
+}
+
 async function synchronizeRemoteOrder(
   docRef: DocumentReference,
   orderId: string,
+  initialPaidOrder?: PosOrder,
 ): Promise<void> {
   const operationId = crypto.randomUUID();
   const order = await db.runTransaction(async (transaction) => {
@@ -1352,12 +1435,16 @@ async function synchronizeRemoteOrder(
     const current = snapshot.data() as PosOrder;
     if (!canClaimRemoteOrderSync(current)) return null;
     const updatedAt = new Date().toISOString();
+    const isInitialRevision = initialPaidOrder && current.updatedAt === initialPaidOrder.updatedAt &&
+      current.version === initialPaidOrder.version;
+    const startCreateTracking = current.hkCreateAttempted === undefined && isInitialRevision;
     const claimed: PosOrder = {
       ...current,
       status: "SYNCING",
       paymentStatus: current.paymentStatus ?? "PAID",
       syncStatus: "SYNCING",
       syncOperationId: operationId,
+      ...(startCreateTracking ? { hkCreateAttempted: false } : {}),
       version: (current.version ?? 0) + 1,
       updatedAt,
     };
@@ -1366,6 +1453,7 @@ async function synchronizeRemoteOrder(
       paymentStatus: claimed.paymentStatus,
       syncStatus: claimed.syncStatus,
       syncOperationId: claimed.syncOperationId,
+      ...(startCreateTracking ? { hkCreateAttempted: false } : {}),
       version: claimed.version,
       updatedAt,
     });
@@ -1380,7 +1468,7 @@ async function synchronizeRemoteOrder(
       const snapshot = await transaction.get(docRef);
       if (!snapshot.exists) return false;
       const current = snapshot.data() as PosOrder;
-      if (current.syncOperationId !== operationId) return false;
+      if (!canContinueRemoteOrderSync(current) || current.syncOperationId !== operationId) return false;
       transaction.update(docRef, {
         ...values,
         version: (current.version ?? 0) + 1,
@@ -1390,6 +1478,7 @@ async function synchronizeRemoteOrder(
 
   let hkOrderNumber = order.hkOrderNumber;
   let remoteActualPayment = readRemoteOrderPayAmount(order.remoteActualPayment);
+  let hkCreateAttempted = order.hkCreateAttempted;
   try {
     if (!Number.isSafeInteger(order.totalAmount) || order.totalAmount < 0) {
       throw new Error(
@@ -1397,6 +1486,15 @@ async function synchronizeRemoteOrder(
       );
     }
     if (!hkOrderNumber) {
+      if (hkCreateAttempted !== false) {
+        await updateCurrentOperation(requireHkOrderReconciliation(order));
+        return;
+      }
+      if (!await updateCurrentOperation({
+        hkCreateAttempted: true,
+        updatedAt: new Date().toISOString(),
+      })) return;
+      hkCreateAttempted = true;
       const createResponse = await createRemoteOrder({
         uid: order.uid || "",
         goodsItems: order.items.map((item) => ({
@@ -1412,7 +1510,7 @@ async function synchronizeRemoteOrder(
 
       hkOrderNumber =
         typeof createResponse.data?.orderNumber === "string"
-          ? createResponse.data.orderNumber
+          ? createResponse.data.orderNumber.trim()
           : null;
       if (!hkOrderNumber) {
         throw new Error("order_create không trả về orderNumber.");
@@ -1432,7 +1530,15 @@ async function synchronizeRemoteOrder(
       ? await queryPaymentStatus({ orderNumber: hkOrderNumber })
       : null;
 
+    const firstPayment = statusResponse && order.hkCreateAttempted === true &&
+      !order.remotePaymentAttemptedAt && hkPaymentRecordIsMissing(statusResponse);
+    if (statusResponse && !firstPayment &&
+        !isRemotePaymentConfirmed(statusResponse) && !isRemotePaymentRetryable(statusResponse)) {
+      throw new Error(`HK chưa xác nhận đơn có thể thanh toán lại: ${statusResponse.msg}`);
+    }
     if (!statusResponse || !isRemotePaymentConfirmed(statusResponse)) {
+      const attemptedAt = new Date().toISOString();
+      if (!await updateCurrentOperation({ remotePaymentAttemptedAt: attemptedAt, updatedAt: attemptedAt })) return;
       const payResponse = await confirmRemotePayment({
         orderNumber: hkOrderNumber,
         payAmount: remoteActualPayment,
@@ -1476,20 +1582,22 @@ async function synchronizeRemoteOrder(
     const errorMessage =
       error instanceof Error ? error.message : String(error);
     const updatedAt = new Date().toISOString();
-    await updateCurrentOperation({
-      status: "SYNC_FAILED",
-      paymentStatus: order.paymentStatus ?? "PAID",
-      syncStatus: "SYNC_FAILED",
-      hkOrderNumber: hkOrderNumber || null,
-      remoteActualPayment,
-      syncOperationId: operationId,
-      updatedAt,
-      sync: {
-        retryCount: (order.sync?.retryCount || 0) + 1,
-        lastError: errorMessage,
-        syncedAt: null,
-      },
-    });
+    await updateCurrentOperation(!hkOrderNumber && hkCreateAttempted !== false
+      ? requireHkOrderReconciliation(order)
+      : {
+        status: "SYNC_FAILED",
+        paymentStatus: order.paymentStatus ?? "PAID",
+        syncStatus: "SYNC_FAILED",
+        hkOrderNumber: hkOrderNumber || null,
+        remoteActualPayment,
+        syncOperationId: operationId,
+        updatedAt,
+        sync: {
+          retryCount: (order.sync?.retryCount || 0) + 1,
+          lastError: errorMessage,
+          syncedAt: null,
+        },
+      });
     logger.error("[Đồng bộ đơn] Thất bại, thanh toán local vẫn hợp lệ", {
       orderId,
       hkOrderNumber,
@@ -1569,7 +1677,7 @@ export const onOrderLocalPaid = onDocumentWritten(
     const docRef = db
       .collection(POS_COLLECTIONS.orders)
       .doc(event.params.orderId);
-    await synchronizeRemoteOrder(docRef, event.params.orderId);
+    await synchronizeRemoteOrder(docRef, event.params.orderId, before.status === "DRAFT" ? after : undefined);
   },
 );
 
@@ -1580,37 +1688,45 @@ export const retryFailedOrderSyncs = onSchedule(
     timeoutSeconds: 120,
   },
   async () => {
-    const snapshot = await db
-      .collection(POS_COLLECTIONS.orders)
+    const orders = db.collection(POS_COLLECTIONS.orders);
+    const cutoff = new Date(Date.now() - REMOTE_ORDER_SYNC_TIMEOUT_MS).toISOString();
+    const stale = orders.where("status", "==", "SYNCING")
+      .where("updatedAt", "<=", cutoff).orderBy("updatedAt").limit(50);
+    const failed = await orders
       .where("status", "==", "SYNC_FAILED")
-      .where("sync.retryCount", "<", 5)
+      .where("sync.retryCount", "<", REMOTE_ORDER_SYNC_RETRY_LIMIT)
       .limit(50)
       .get();
 
-    if (snapshot.empty) return;
-
-    let queuedCount = 0;
-    for (const document of snapshot.docs) {
-      const queued = await db.runTransaction(async (transaction) => {
+    const recover = (document: DocumentSnapshot, isStale: boolean) =>
+      db.runTransaction(async (transaction) => {
         const currentSnapshot = await transaction.get(document.ref);
         if (!currentSnapshot.exists) return false;
         const order = currentSnapshot.data() as PosOrder;
-        if (!canQueueRemoteOrderRetry(order)) return false;
-        transaction.update(document.ref, {
-          status: "LOCAL_PAID",
-          paymentStatus: order.paymentStatus ?? "PAID",
-          syncStatus: "PENDING",
-          syncOperationId: null,
-          version: (order.version ?? 0) + 1,
-          updatedAt: new Date().toISOString(),
-        });
+        const eligible = isStale ? canRecoverStaleRemoteOrderSync(order, cutoff) :
+          canQueueRemoteOrderRetry(order) && (order.sync?.retryCount ?? 0) < REMOTE_ORDER_SYNC_RETRY_LIMIT;
+        if (!eligible) return false;
+        transaction.update(document.ref, !order.hkOrderNumber && order.hkCreateAttempted !== false
+          ? requireHkOrderReconciliation(order)
+          : queueRemoteOrderSync(order));
         return true;
       });
-      if (queued) queuedCount += 1;
+
+    let recoveredCount = (await Promise.all(failed.docs.map((document) => recover(document, false))))
+      .filter(Boolean).length;
+    // Legacy package orders share SYNCING but use a different worker. Page past them.
+    let page = await stale.get();
+    while (!page.empty && recoveredCount < 100) {
+      const candidates = page.docs
+        .filter((document) => canRecoverStaleRemoteOrderSync(document.data() as PosOrder, cutoff))
+        .slice(0, 100 - recoveredCount);
+      recoveredCount += (await Promise.all(candidates.map((document) => recover(document, true))))
+        .filter(Boolean).length;
+      if (page.size < 50 || recoveredCount >= 100) break;
+      page = await stale.startAfter(page.docs[page.size - 1]).get();
     }
-    if (queuedCount === 0) return;
-    logger.info("[Đồng bộ đơn] Đã xếp lại đơn lỗi", {
-      count: queuedCount,
-    });
+    if (recoveredCount > 0) {
+      logger.info("[Đồng bộ đơn] Đã xử lý đơn lỗi hoặc quá hạn", { count: recoveredCount });
+    }
   },
 );

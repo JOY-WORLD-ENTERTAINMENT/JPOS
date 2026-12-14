@@ -12,7 +12,7 @@ import { canReadOrder, hasReportPermission } from "../order/reportAccessPolicy";
 import { listCloseoutOrdersForUser } from "../order/functions";
 import { getCurrentVietnamDayRange } from "../order/orderHistoryRange";
 import { reconcileCompletedPayOSOrder } from "./payosFunctions";
-import { confirmedPayOSAttempt, isPayOSOrder, needsPayOSReconciliation, payOSReconciliationDueAt } from "./payosReconciliationPolicy";
+import { confirmedPayOSAttempt, isPayOSOrder, needsPayOSReconciliation, payOSReconciliationDeadline, payOSReconciliationDueAt } from "./payosReconciliationPolicy";
 
 async function authorize(userId: string, device: ActivePosDevice) {
   const session = await getPosAuthSession(userId);
@@ -53,8 +53,9 @@ async function initialize(ref: DocumentReference): Promise<PosOrder> {
   return db.runTransaction(async (transaction) => {
     const order = (await transaction.get(ref)).data() as PosOrder;
     if (!needsPayOSReconciliation(order) || order.payosReconciliation) return order;
-    const dueAt = payOSReconciliationDueAt(order) ?? new Date().toISOString();
-    const payosReconciliation = { dueAt, nextCheckAt: dueAt };
+    const now = Date.now();
+    const dueAt = payOSReconciliationDueAt(order) ?? new Date(now).toISOString();
+    const payosReconciliation = { dueAt, nextCheckAt: now < payOSReconciliationDeadline(order) ? dueAt : null };
     transaction.update(ref, { payosReconciliation });
     return { ...order, payosReconciliation };
   });
@@ -74,7 +75,8 @@ export async function handlePayOSReconciliation(
     for (let index = 0; index < result.orders.length; index += 4) {
       const group = result.orders.slice(index, index + 4);
       await Promise.all(group.map(async (order, offset) => {
-        if (!needsPayOSReconciliation(order)) return;
+        if (!needsPayOSReconciliation(order) ||
+            (Date.now() >= payOSReconciliationDeadline(order) && !confirmedPayOSAttempt(order))) return;
         if (Date.now() >= deadline) { incomplete = true; return; }
         result.orders[index + offset] = await reconcileCompletedPayOSOrder(
           db.collection(POS_COLLECTIONS.orders).doc(order.localOrderId),
@@ -133,8 +135,10 @@ export async function handlePayOSReconciliation(
     page = await query.startAfter(page.docs[page.docs.length - 1]).get();
   }
   // Check newly overdue orders before warning, and repair legacy PAID evidence.
+  const now = Date.now();
   const initialChecks = pending.filter(({ order }) => confirmedPayOSAttempt(order) ||
-    (!order.payosReconciliation?.alertedAt && Date.parse(order.payosReconciliation?.dueAt ?? "") <= Date.now())).slice(0, 4);
+    (now < payOSReconciliationDeadline(order) && !order.payosReconciliation?.alertedAt &&
+      Date.parse(order.payosReconciliation?.dueAt ?? "") <= now)).slice(0, 4);
   await Promise.all(initialChecks.map(async (entry) => {
     entry.order = await reconcileCompletedPayOSOrder(entry.ref, 8000);
   }));
