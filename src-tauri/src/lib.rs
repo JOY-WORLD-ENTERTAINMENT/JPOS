@@ -3,6 +3,7 @@
 // =============================================================================
 
 use serde::Serialize;
+mod arcade_setup_card;
 mod card_reader;
 mod cash_drawer;
 mod printer;
@@ -473,6 +474,8 @@ pub fn run() {
             printer::list_printers,
             cash_drawer::open_cash_drawer,
             print_receipt_silent,
+            arcade_setup_card::read_arcade_setup_card,
+            arcade_setup_card::write_arcade_setup_card,
             card_reader::read_member_card,
             card_reader::cancel_member_card_read,
             #[cfg(windows)]
